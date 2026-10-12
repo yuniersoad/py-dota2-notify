@@ -99,7 +99,12 @@ async def process_match(match: Match, redis_client: redis.Redis, db_client: Cosm
                 for user_id_bytes in user_ids_to_notify:
                     user_id = int(user_id_bytes.decode('utf-8'))
                     logger.info(f"User {user_id} should be notified about player {account_id} in match {match.match_id}")
-                    await send_notification(user_id, account_id, match, db_client, telegram_client)
+                    try:
+                        await send_notification(user_id, account_id, match, db_client, telegram_client)
+                    except httpx.HTTPStatusError as e:
+                        logger.warning(f"Failed to send Telegram notification to user {user_id} (status {e.response.status_code}): {e}")
+                    except Exception as e:
+                        logger.error(f"Unexpected error sending notification to user {user_id}: {e}")
     except redis.RedisError as e:
         logger.error(f"Redis error while processing match {match.match_id}: {e}")
 

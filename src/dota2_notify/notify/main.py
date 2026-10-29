@@ -1,7 +1,10 @@
 import asyncio
 import logging
+import math
 import signal
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import httpx
 import redis.asyncio as redis
 
@@ -130,16 +133,56 @@ async def save_match_sequence_num(metadata_container, seq_num):
     await metadata_container.upsert_item(body=metadata_doc)
 
 
-async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redis, db_client: CosmosDbUserService, telegram_client: TelegramClient, metadata_container, poll_interval: float, rate_limit_backoff_time: float, redact=None):
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def compute_backoff(retry_after: float | None, attempt: int, base: float, max_backoff: float) -> float:
+    """Exponential backoff: Retry-After (or base) doubled per consecutive attempt, capped."""
+    base_delay = retry_after if retry_after is not None else base
+    exponent = max(0, min(attempt - 1, 32))
+    return min(base_delay * (2 ** exponent), max_backoff)
+
+
+async def interruptible_sleep(seconds: float) -> None:
+    """Sleep in short slices so a shutdown signal is honored promptly."""
+    remaining = seconds
+    while remaining > 0 and keep_running:
+        step = min(1.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+
+
+async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redis, db_client: CosmosDbUserService, telegram_client: TelegramClient, metadata_container, poll_interval: float, rate_limit_backoff_time: float, redact=None, rate_limit_max_backoff_time: float = 300.0):
     """Poll the Steam API for new matches indefinitely."""
     start_at_match_seq_num = await get_match_sequence_num(metadata_container)
     batch_size = 100
     iterations = 0
+    consecutive_rate_limits = 0
 
     if start_at_match_seq_num is None:
         return
 
     while keep_running:
+        matches = []
         try:
             iterations += 1
             logger.info(f"Fetching matches starting from sequence number {start_at_match_seq_num}")
@@ -148,6 +191,7 @@ async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redi
                 matches_requested=batch_size
             )
 
+            consecutive_rate_limits = 0
             matches = match_history.result.matches
             if matches:
                 first_seq_num, first_match_id = matches[0].match_seq_num, matches[0].match_id
@@ -177,8 +221,22 @@ async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redi
 
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429 or e.response.status_code == 503:
-                logger.warning(f"Rate limit hit. Waiting for {rate_limit_backoff_time} seconds.")
-                await asyncio.sleep(rate_limit_backoff_time)
+                consecutive_rate_limits += 1
+                raw_retry_after = e.response.headers.get("Retry-After")
+                retry_after = parse_retry_after(raw_retry_after)
+                delay = compute_backoff(
+                    retry_after, consecutive_rate_limits,
+                    rate_limit_backoff_time, rate_limit_max_backoff_time,
+                )
+                logger.warning(
+                    "Rate limit hit (status %s, consecutive: %s). Retry-After header: %s (parsed: %s). Waiting %.1f seconds.",
+                    e.response.status_code,
+                    consecutive_rate_limits,
+                    raw_retry_after if raw_retry_after is not None else "not provided",
+                    f"{retry_after:.1f}s" if retry_after is not None else "n/a",
+                    delay,
+                )
+                await interruptible_sleep(delay)
                 continue
             else:
                 safe_msg = redact(str(e)) if redact else str(e)
@@ -249,6 +307,7 @@ async def main() -> None:
             metadata_container,
             poll_interval=settings.poll_interval, 
             rate_limit_backoff_time=settings.rate_limit_backoff_time,
+            rate_limit_max_backoff_time=settings.rate_limit_max_backoff_time,
             redact=redact
         )
 

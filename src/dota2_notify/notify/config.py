@@ -21,6 +21,7 @@ class Settings(BaseSettings):
 
     poll_interval: float = Field(5.0, alias="POLL__INTERVAL")
     rate_limit_backoff_time: float = Field(60.0, alias="RATELIMIT__BACKOFFTIME")
+    rate_limit_max_backoff_time: float = Field(300.0, alias="RATELIMIT__MAXBACKOFFTIME")
 
     model_config = SettingsConfigDict(
         env_file=".env",

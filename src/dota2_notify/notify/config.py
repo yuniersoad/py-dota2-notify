@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     redis_port: int = Field(..., alias="REDIS__PORT")
 
     poll_interval: float = Field(5.0, alias="POLL__INTERVAL")
+    catchup_poll_interval: float = Field(1.0, alias="POLL__CATCHUPINTERVAL")
+    catchup_lag_threshold: float = Field(300.0, alias="POLL__CATCHUPLAGTHRESHOLD")
     rate_limit_backoff_time: float = Field(60.0, alias="RATELIMIT__BACKOFFTIME")
     rate_limit_max_backoff_time: float = Field(300.0, alias="RATELIMIT__MAXBACKOFFTIME")
 

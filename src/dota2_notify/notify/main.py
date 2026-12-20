@@ -171,7 +171,19 @@ async def interruptible_sleep(seconds: float) -> None:
         remaining -= step
 
 
-async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redis, db_client: CosmosDbUserService, telegram_client: TelegramClient, metadata_container, poll_interval: float, rate_limit_backoff_time: float, redact=None, rate_limit_max_backoff_time: float = 300.0):
+async def consume_match_feed(
+    steam_client: SteamClient,
+    redis_client: redis.Redis,
+    db_client: CosmosDbUserService,
+    telegram_client: TelegramClient,
+    metadata_container,
+    poll_interval: float,
+    rate_limit_backoff_time: float,
+    redact=None,
+    rate_limit_max_backoff_time: float = 300.0,
+    catchup_poll_interval: float = 1.0,
+    catchup_lag_threshold: float = 300.0,
+):
     """Poll the Steam API for new matches indefinitely."""
     start_at_match_seq_num = await get_match_sequence_num(metadata_container)
     batch_size = 100
@@ -183,6 +195,7 @@ async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redi
 
     while keep_running:
         matches = []
+        lag_seconds: int | None = None
         try:
             iterations += 1
             logger.info(f"Fetching matches starting from sequence number {start_at_match_seq_num}")
@@ -216,8 +229,6 @@ async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redi
                     await save_match_sequence_num(metadata_container, start_at_match_seq_num)
             else:
                 logger.info("No new matches found.")
-                if keep_running: 
-                    await asyncio.sleep(2*poll_interval)
 
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429 or e.response.status_code == 503:
@@ -245,17 +256,20 @@ async def consume_match_feed(steam_client: SteamClient, redis_client: redis.Redi
             safe_msg = redact(str(e)) if redact else str(e)
             logger.error(f"An unexpected error occurred: {safe_msg}")
 
-        sleep_time = poll_interval
-        # we are up to date, can wait longer before next poll
-        if len(matches) < (batch_size * 0.9): 
-            sleep_time = 2*poll_interval
-        # we are not likely up to date, but valve removes some "private" matches, so we got less matches than requested
-        # adding some time for randomization
-        elif len(matches) < batch_size and len(matches) >= (batch_size * 0.9): 
+        if lag_seconds is not None and lag_seconds > catchup_lag_threshold:
+            sleep_time = catchup_poll_interval
+        elif len(matches) < (batch_size * 0.9):
+            # we are up to date, can wait longer before next poll
+            sleep_time = 2 * poll_interval
+        elif len(matches) < batch_size:
+            # we are not likely up to date, but valve removes some "private" matches, so we got less matches than requested
+            # adding some time for randomization
             sleep_time = poll_interval + 1.0
-        
+        else:
+            sleep_time = poll_interval
+
         if keep_running:
-            logger.info("Waiting %ss before next poll.", sleep_time) 
+            logger.info("Waiting %ss before next poll.", sleep_time)
             await asyncio.sleep(sleep_time)
 
 
@@ -305,9 +319,11 @@ async def main() -> None:
             db_client, 
             telegram_client, 
             metadata_container,
-            poll_interval=settings.poll_interval, 
+            poll_interval=settings.poll_interval,
             rate_limit_backoff_time=settings.rate_limit_backoff_time,
             rate_limit_max_backoff_time=settings.rate_limit_max_backoff_time,
+            catchup_poll_interval=settings.catchup_poll_interval,
+            catchup_lag_threshold=settings.catchup_lag_threshold,
             redact=redact
         )
 

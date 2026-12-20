@@ -67,6 +67,23 @@ def _empty_history():
     return history
 
 
+def _history_with_matches(count: int, lag_seconds: int):
+    now = 1_700_000_000
+    duration = 1800
+    start_time = now - lag_seconds - duration
+    matches = []
+    for idx in range(count):
+        m = MagicMock()
+        m.match_seq_num = 1000 + idx
+        m.match_id = 5000 + idx
+        m.start_time = start_time
+        m.duration = duration
+        matches.append(m)
+    history = MagicMock()
+    history.result.matches = matches
+    return history, now
+
+
 @pytest.fixture
 def loop_env(monkeypatch):
     """Patch sleeps, record them, and stop the loop after N steam calls."""
@@ -82,6 +99,8 @@ def loop_env(monkeypatch):
     monkeypatch.setattr(notify_main.asyncio, "sleep", fake_sleep)
     monkeypatch.setattr(notify_main, "keep_running", True)
     monkeypatch.setattr(notify_main, "get_match_sequence_num", AsyncMock(return_value=1000))
+    monkeypatch.setattr(notify_main, "save_match_sequence_num", AsyncMock())
+    monkeypatch.setattr(notify_main, "process_match", AsyncMock())
     return sleeps
 
 
@@ -157,3 +176,34 @@ async def test_success_resets_counter(loop_env):
 async def test_backoff_is_capped(loop_env):
     await _run([_status_error(429)] * 6 + [_empty_history()])
     assert loop_env[:6] == [60, 120, 240, 300, 300, 300]
+
+
+@pytest.mark.asyncio
+async def test_empty_batch_sleeps_once(loop_env):
+    await _run([_empty_history(), _empty_history()])
+    assert loop_env == [10.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [50, 95, 100])
+async def test_lagging_uses_catchup_interval_regardless_of_batch_size(loop_env, monkeypatch, count):
+    history, now = _history_with_matches(count=count, lag_seconds=600)
+    monkeypatch.setattr(notify_main.time, "time", lambda: now)
+    await _run([history, _empty_history()], catchup_poll_interval=1.0, catchup_lag_threshold=300.0)
+    assert loop_env == [1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "expected_sleep"),
+    [
+        (50, 10.0),
+        (95, 6.0),
+        (100, 5.0),
+    ],
+)
+async def test_caught_up_uses_normal_poll_intervals(loop_env, monkeypatch, count, expected_sleep):
+    history, now = _history_with_matches(count=count, lag_seconds=180)
+    monkeypatch.setattr(notify_main.time, "time", lambda: now)
+    await _run([history, _empty_history()], catchup_poll_interval=1.0, catchup_lag_threshold=300.0)
+    assert loop_env == [expected_sleep]
